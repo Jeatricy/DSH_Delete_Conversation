@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Delete Conversation",
-    "description": "Adds a Delete button beside Archive to permanently remove a conversation's local history after confirmation."
+    "description": "Use the trash icon in the conversation list or choose Delete conversation from the More menu. Confirm to permanently delete the selected conversation’s local history."
   },
   "done": "Done",
   "completedTitle": "Conversation deleted",
@@ -15,6 +15,7 @@
   "confirm": "Delete permanently",
   "pending": "Stopping work and deleting…",
   "failed": "Deletion failed",
+  "invalidResponse": "No valid deletion result for this conversation. Refresh to check its status.",
   "retry": "Retry deletion",
   "unsupported": "This DSH version does not support safe deletion. See the plugin documentation."
 }

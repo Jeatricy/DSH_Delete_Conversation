@@ -1,4 +1,4 @@
-import { createHostAdapter } from './src/host-adapter.js';
+import { createHostAdapter, isSupportedSessionId } from './src/host-adapter.js';
 
 export const name = 'delete-conversation';
 export const inject = ['connection', 'loader', 'agentLoop', 'agents', 'sessions', 'sessionPersistence', 'workspaceRegistry', 'storageDomain', 'sessionProjectionCache', 'sessionQuery'];
@@ -10,8 +10,8 @@ export function createRpcHandler(adapter) {
     if (peer?.principal?.kind !== 'owner') return failure('delete/forbidden', 'Only the DSH owner can delete conversations.');
     if (endpoint !== 'delete') return failure('delete/not-found', 'Unknown deletion operation.');
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)
-      || Object.keys(payload).some((key) => !['sessionId', 'confirm'].includes(key))
-      || typeof payload.sessionId !== 'string' || payload.confirm !== true) {
+      || Object.keys(payload).length !== 2 || !Object.hasOwn(payload, 'sessionId') || !Object.hasOwn(payload, 'confirm')
+      || !isSupportedSessionId(payload.sessionId) || payload.confirm !== true) {
       return failure('delete/bad-request', 'A sessionId and explicit confirmation are required.');
     }
     try {
@@ -34,7 +34,7 @@ export function createFetchHandler(adapter) {
     let envelope;
     try { envelope = await request.json(); }
     catch { return new Response('Invalid JSON', { status: 400 }); }
-    if (envelope?.type !== 'client-request' || typeof envelope.rpcId !== 'string'
+    if (envelope?.type !== 'client-request' || typeof envelope.rpcId !== 'string' || !envelope.rpcId.trim()
       || envelope.method !== 'dsh-delete-conversation/delete') {
       return new Response('Invalid deletion request envelope', { status: 400 });
     }

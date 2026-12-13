@@ -17,7 +17,9 @@ test('only an authenticated owner can reach permanent deletion', async () => {
 test('confirmation and exact input shape are required', async () => {
   let calls = 0;
   const rpc = createRpcHandler({ deleteSession: async () => { calls++; } });
-  for (const payload of [null, [], {}, { sessionId: 'session-test' }, { ...request, confirm: false }, { ...request, path: '/' }]) {
+  for (const payload of [null, [], {}, { sessionId: 'session-test' }, { ...request, confirm: false }, { ...request, path: '/' },
+    { ...request, confirm: 'true' }, Object.create(request), { ...request, sessionId: '' }, { ...request, sessionId: 'session-test.' },
+    { ...request, sessionId: '../session-test' }]) {
     assert.equal((await rpc('delete', payload, undefined, owner)).error.code, 'delete/bad-request');
   }
   assert.equal((await rpc('erase-all', request, undefined, owner)).error.code, 'delete/not-found');
@@ -51,6 +53,7 @@ test('exact API route validates transport envelopes before deletion', async () =
   });
   assert.equal((await fetchHandler(make('{}', 'text/plain'))).status, 415);
   assert.equal((await fetchHandler(make('{broken'))).status, 400);
+  assert.equal((await fetchHandler(make(JSON.stringify({ type: 'client-request', rpcId: '', method: 'dsh-delete-conversation/delete', payload: request })))).status, 400);
   assert.equal((await fetchHandler(make(JSON.stringify({ type: 'client-request', rpcId: '1', method: 'wrong', payload: request })))).status, 400);
   assert.equal(calls, 0);
   const response = await fetchHandler(make(JSON.stringify({ type: 'client-request', rpcId: 'test-correlation', method: 'dsh-delete-conversation/delete', payload: request })));

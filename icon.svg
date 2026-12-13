@@ -1,5 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Delete conversation">
-  <rect width="64" height="64" rx="16" fill="#fef2f2"/>
-  <path d="M15 17h34v23a7 7 0 0 1-7 7H27l-10 6V40h-2z" fill="#fff" stroke="#b91c1c" stroke-width="3" stroke-linejoin="round"/>
-  <path d="M24 26h17m-13 0v-4h9v4m-11 0 1 14h11l1-14m-8 4v6m4-6v6" fill="none" stroke="#b91c1c" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none" role="img" aria-label="Delete conversation">
+  <defs>
+    <linearGradient id="delete-bin" x1="10" y1="7" x2="24" y2="29" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F28C72"/>
+      <stop offset="1" stop-color="#D34164"/>
+    </linearGradient>
+  </defs>
+  <path d="M9.6 14h16.8l-.88 9.4A4 4 0 0 1 21.54 27h-5.49l-4.14 2.45a.8.8 0 0 1-1.2-.62Z" fill="url(#delete-bin)"/>
+  <path d="M8.5 10.9h19M14.5 10.9V9.2A1.7 1.7 0 0 1 16.2 7.5h3.6a1.7 1.7 0 0 1 1.7 1.7v1.7" stroke="url(#delete-bin)" stroke-width="2.5" stroke-linecap="round"/>
+  <path d="m15.35 17.7.3 5.4m5-5.4-.3 5.4" stroke="#fff" stroke-width="2" stroke-linecap="round"/>
 </svg>

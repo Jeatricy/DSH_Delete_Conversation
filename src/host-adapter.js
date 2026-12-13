@@ -9,10 +9,10 @@ import { createHash, randomUUID } from 'node:crypto';
 // Private boundaries used deliberately: labeled Cordis lifecycle disposer,
 // JSONL tracker/cache, projection-cache write admission, query reconciliation,
 // and workspace's header-only indexes. Never synthesize lifecycle events.
-export const SUPPORTED_DSH_VERSIONS = Object.freeze(['0.2.1-rc.3', '0.2.1-rc.5', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5']);
 // 0.2.2 moved schedules to the host-level service: tasks are selected by delivery
 // target inside the schedule write queue and removed through `removeRows`.
-const HOST_SCHEDULE_VERSIONS = Object.freeze(new Set(['0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5']));
+const HOST_SCHEDULE_VERSIONS = new Set(['0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5', '0.3.0-rc.1']);
+export const SUPPORTED_DSH_VERSIONS = Object.freeze(['0.2.1-rc.3', '0.2.1-rc.5', ...HOST_SCHEDULE_VERSIONS]);
 const ORIGINAL = Symbol.for('cordis.original');
 const EFFECT = Symbol.for('cordis.effect');
 const PACKAGES = ['dsh-agent-loop', 'dsh-session-persistence-jsonl', 'dsh-workspace',
@@ -30,9 +30,12 @@ function refuse(message) { throw new DeleteSessionError('unsupported-host', mess
 function method(object, name) {
   if (typeof object?.[name] !== 'function') refuse(`Unsupported DSH adapter: missing ${name}().`);
 }
-function sessionId(value) {
+export function isSupportedSessionId(value) {
   // Normal generated ids and safe configured ids; no path encoding guesses.
-  if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(value)) {
+  return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(value) && !value.endsWith('.');
+}
+function sessionId(value) {
+  if (!isSupportedSessionId(value)) {
     throw new DeleteSessionError('invalid-session-id', 'Invalid or unsupported conversation id.');
   }
   return value;
@@ -271,6 +274,8 @@ export async function createHostAdapter(ctx, options = {}) {
   if ((options.platform ?? process.platform) !== 'win32') refuse('Conversation deletion currently supports Windows only.');
   const hostVersion = await (options.verifyVersion ?? verifyHostVersion)(ctx);
   const hostSchedule = HOST_SCHEDULE_VERSIONS.has(hostVersion);
+  const stopWithoutArchive = hostVersion === '0.3.0-rc.1';
+  if (stopWithoutArchive) method(ctx, 'parallel');
   const fs = options.fs ?? nodeFs;
   const agents = concrete(ctx.agents);
   const sessions = concrete(ctx.sessions);
@@ -430,6 +435,13 @@ export async function createHostAdapter(ctx, options = {}) {
       const snapshot = await Reflect.apply(statOriginal, persistence, [id]);
       const header = live?.session.header ?? snapshot?.header;
       if (!header) throw new DeleteSessionError('session-not-found', 'Conversation does not exist.');
+      if (header.id !== id || (live && live.id !== id)) refuse('Conversation identity does not match the requested id.');
+      const checkIdentity = candidate => {
+        if (candidate?.id !== id || candidate.createdAt !== header.createdAt || candidate.cwd !== header.cwd) {
+          throw new DeleteSessionError('session-changed', 'Conversation identity changed during deletion.');
+        }
+      };
+      if (snapshot) checkIdentity(snapshot.header);
       if (header.origin === 'subagent') throw new DeleteSessionError('child-session', 'Delete the parent conversation from its conversation menu; direct child deletion is unsupported.');
       const directory = await checkedSessionDirectory(persistence, header, fs);
       await checkedCachePaths(projectionDomain, fs);
@@ -442,7 +454,7 @@ export async function createHostAdapter(ctx, options = {}) {
           descendants.add(row.header.id); changed = true;
         }
       } while (changed);
-      plan = { header, directory, headers, descendants: descendants.size - 1, removed: false };
+      plan = { header, checkIdentity, directory, headers, descendants: descendants.size - 1, removed: false };
       blocked.add(id);
       let restoreSend;
       try {
@@ -453,7 +465,9 @@ export async function createHostAdapter(ctx, options = {}) {
           restoreSend = undo.at(-1);
         }
         if (live) {
-          await workspace.archiveSession(id, { stopActivity: true });
+          // Archiving on 0.3 can remove a clean worktree. Our gate already blocks new turns.
+          if (stopWithoutArchive) await ctx.parallel('workspace/session-stop', { sessionId: id });
+          else await workspace.archiveSession(id, { stopActivity: true });
           if (subagents) await subagents.drainDescendants([live]);
           await disposer();
         }
@@ -473,10 +487,16 @@ export async function createHostAdapter(ctx, options = {}) {
     let handle;
     try {
       const snapshot = await Reflect.apply(statOriginal, persistence, [id]);
-      if (snapshot) handle = await Reflect.apply(openOriginal, persistence, [id, 'write']);
-      else if (!plan.removed && plan.directory.exists) throw new DeleteSessionError('session-changed', 'Conversation storage disappeared during deletion; retry after restarting DSH.');
+      if (snapshot) {
+        plan.checkIdentity(snapshot.header);
+        handle = await Reflect.apply(openOriginal, persistence, [id, 'write']);
+        plan.checkIdentity(handle.header);
+      }
       // Never flush or append through this deletion handle. It retains exclusive ownership only.
       const current = await checkedSessionDirectory(persistence, plan.header, fs);
+      if (current.dir !== plan.directory.dir || (!plan.removed && !handle && (plan.directory.exists || current.exists))) {
+        throw new DeleteSessionError('session-changed', 'Conversation storage changed during deletion; retry after restarting DSH.');
+      }
       plan.removed = true; // rm can fail after a partial removal; keep the gate and retry plan.
       if (current.exists) await fs.rm(current.dir, { recursive: true, force: true });
       const cacheCopies = await cleanupMetadata(id, plan);

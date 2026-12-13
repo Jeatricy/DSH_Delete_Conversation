@@ -4,7 +4,6 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { JSDOM } from 'jsdom';
 import { readFile } from 'node:fs/promises';
-import { createClientPlugin } from '../src/client.js';
 
 const dictionaries = Object.fromEntries(await Promise.all(['en', 'zh'].map(async (lang) => [lang,
   JSON.parse(await readFile(new URL(`../locale/${lang}.json`, import.meta.url), 'utf8')),
@@ -34,8 +33,15 @@ test('delete UI requires confirmation, prevents repeat requests, and reports fai
       reconnect: () => { reconnects++; },
     },
   };
-  createClientPlugin(React, dictionaries).apply(ctx);
+  const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  let entry;
+  dom.window.__ModuleLoader__ = { load(module) { entry = module; } };
+  await import(new URL(`../${manifest.exports['./client']}`, import.meta.url));
+  assert.equal(entry.id, manifest.name);
+  entry.factory(name => { assert.equal(name, 'react'); return React; }).apply(ctx);
   const Row = registrations.get('sidebar.workspaces.session.row.action').component;
+  const Menu = registrations.get('sidebar.workspaces.session.menu.item').component;
+  let menuOpen = true;
   const Overlay = registrations.get('shell.overlay').component;
   const t = (key) => dictionaries.zh[key];
   const root = createRoot(document.getElementById('root'));
@@ -43,7 +49,14 @@ test('delete UI requires confirmation, prevents repeat requests, and reports fai
   try {
     await act(async () => root.render(React.createElement(React.Fragment, null,
       React.createElement(Row, { sessionId: 'fixture-id', displayTitle: 'Only this conversation', t }),
+      React.createElement(Menu, { sessionId: 'other-id', displayTitle: 'Menu selection', t,
+        useMenuOpenState: () => [menuOpen, open => { menuOpen = open; }] }),
       React.createElement(Overlay, { t }))));
+    await click('.dsh-delete-menu');
+    assert.equal(menuOpen, false);
+    await click('.dsh-delete-button');
+    assert.equal(document.querySelector('.dsh-delete-title').textContent, 'Menu selection', 'an open confirmation cannot be retargeted');
+    await click('.dsh-delete-footer button');
     await click('.dsh-delete-button');
     assert.equal(calls.length, 0, 'opening confirmation must never invoke deletion');
     assert.equal(document.querySelector('dialog').open, true);
@@ -68,12 +81,19 @@ test('delete UI requires confirmation, prevents repeat requests, and reports fai
 
     await click('.dsh-delete-confirm');
     assert.equal(calls.length, 2);
-    await act(async () => complete({ ok: true, value: { deleted: true } }));
+    for (const value of [{ deleted: false, sessionId: 'fixture-id' }, { deleted: true, sessionId: 'other-id' }]) {
+      await act(async () => complete({ ok: true, value }));
+      assert.ok(document.querySelector('[role="alert"]').textContent.includes(dictionaries.zh.invalidResponse));
+      assert.equal(reconnects, 0);
+      await click('.dsh-delete-confirm');
+    }
+    const deleted = { sessionId: 'fixture-id', deleted: true };
+    await act(async () => complete({ ok: true, value: deleted }));
     assert.equal(document.querySelector('dialog'), null);
     assert.equal(reconnects, 1, 'refresh the authoritative catalog only after success');
     await click('.dsh-delete-button');
     await click('.dsh-delete-confirm');
-    await act(async () => complete({ ok: true, value: { deleted: true, warnings: [{ message: 'Historical shared cache retained' }] } }));
+    await act(async () => complete({ ok: true, value: { ...deleted, warnings: [{ message: 'Historical shared cache retained' }] } }));
     assert.match(document.querySelector('[role="status"]').textContent, /cache retained/);
     assert.equal(document.querySelector('.dsh-delete-confirm'), null);
     assert.equal(document.querySelector('h2').textContent, dictionaries.zh.completedTitle);

@@ -44,21 +44,26 @@ function createClientPlugin(React, dictionaries) {
         for (const listener of listeners) listener();
       };
       const request = (sessionId, displayTitle) => {
-        if (current?.pending) return;
+        if (current) return;
         publish({ sessionId, displayTitle, pending: false, error: null });
       };
       const close = () => { if (!current?.pending) publish(null); };
-      const confirm = async () => {
-        if (!current || current.pending) return;
-        const target = current;
+      const confirm = async (target, t) => {
+        if (target !== current || target.pending || target.completed) return;
         publish({ ...target, pending: true, error: null });
         try {
           const result = await ctx.connection.rpc.call('/api', 'dsh-delete-conversation/delete', {
             sessionId: target.sessionId,
             confirm: true,
           });
-          if (!result?.ok) throw new Error(result?.error?.message || 'Invalid deletion response');
-          const warnings = result.value?.warnings ?? [];
+          if (disposed) return;
+          if (result?.ok !== true || result.value?.deleted !== true || result.value.sessionId !== target.sessionId) {
+            throw new Error(result?.error?.message || t('invalidResponse'));
+          }
+          const warnings = result.value.warnings ?? [];
+          if (!Array.isArray(warnings) || warnings.some(item => typeof item?.message !== 'string')) {
+            throw new Error(t('invalidResponse'));
+          }
           publish(warnings.length ? { ...target, pending: false, completed: true, warnings, error: null } : null);
           // A fresh generation obtains the authoritative catalog after physical deletion.
           ctx.connection.reconnect();
@@ -108,7 +113,7 @@ function createClientPlugin(React, dictionaries) {
         state.error && h('p', { className: 'dsh-delete-error', role: 'alert' }, `${t('failed')}: ${state.error}`),
         h('div', { className: 'dsh-delete-footer' },
           h('button', { ref: cancel, type: 'button', disabled: state.pending, onClick: close }, t(state.completed ? 'done' : 'cancel')),
-          !state.completed && h('button', { type: 'button', className: 'dsh-delete-confirm', disabled: state.pending, onClick: confirm }, t(state.error ? 'retry' : 'confirm'))));
+          !state.completed && h('button', { type: 'button', className: 'dsh-delete-confirm', disabled: state.pending, onClick: () => confirm(state, t) }, t(state.error ? 'retry' : 'confirm'))));
       }
       function Overlay({ t }) {
         const state = React.useSyncExternalStore(subscribe, snapshot, snapshot);
@@ -131,6 +136,6 @@ function createClientPlugin(React, dictionaries) {
   };
 }
 
-    return createClientPlugin(require('react'), {"en":{"meta":{"title":"Delete Conversation","description":"Adds a Delete button beside Archive to permanently remove a conversation's local history after confirmation."},"done":"Done","completedTitle":"Conversation deleted","cleanupWarning":"The conversation was deleted. An unrecognized historical shared cache was kept to protect other conversations.","delete":"Delete conversation","confirmTitle":"Permanently delete this conversation?","untitled":"Untitled conversation","description":"Permanently removes this conversation's local messages, logs, caches and reminders. This cannot be undone. Running work will be stopped first.","filesNote":"Project files in the working directory are kept. Independent branches and shared attachments are kept.","cancel":"Cancel","confirm":"Delete permanently","pending":"Stopping work and deleting…","failed":"Deletion failed","retry":"Retry deletion","unsupported":"This DSH version does not support safe deletion. See the plugin documentation."},"zh":{"meta":{"title":"永久删除对话","description":"在归档按钮旁添加删除按钮，确认后永久清除所选对话的本地记录。"},"done":"完成","completedTitle":"对话已删除","cleanupWarning":"对话记录已删除。发现无法识别的历史共享缓存，已保留该文件以避免影响其他对话。","delete":"删除对话","confirmTitle":"永久删除这条对话？","untitled":"未命名对话","description":"将永久删除这条对话的本地消息、日志、缓存和定时提醒，无法撤销。运行中的任务会先停止。","filesNote":"工作目录中的项目文件不会删除。独立分支和共享附件保留。","cancel":"取消","confirm":"永久删除","pending":"正在停止任务并删除…","failed":"删除失败","retry":"重试删除","unsupported":"当前 DSH 版本不支持安全删除，请查看插件说明。"}});
+    return createClientPlugin(require('react'), {"en":{"meta":{"title":"Delete Conversation","description":"Use the trash icon in the conversation list or choose Delete conversation from the More menu. Confirm to permanently delete the selected conversation’s local history."},"done":"Done","completedTitle":"Conversation deleted","cleanupWarning":"The conversation was deleted. An unrecognized historical shared cache was kept to protect other conversations.","delete":"Delete conversation","confirmTitle":"Permanently delete this conversation?","untitled":"Untitled conversation","description":"Permanently removes this conversation's local messages, logs, caches and reminders. This cannot be undone. Running work will be stopped first.","filesNote":"Project files in the working directory are kept. Independent branches and shared attachments are kept.","cancel":"Cancel","confirm":"Delete permanently","pending":"Stopping work and deleting…","failed":"Deletion failed","invalidResponse":"No valid deletion result for this conversation. Refresh to check its status.","retry":"Retry deletion","unsupported":"This DSH version does not support safe deletion. See the plugin documentation."},"zh":{"meta":{"title":"永久删除对话","description":"点击对话列表中的垃圾桶，或在「更多」菜单中选择「删除对话」，确认后永久删除所选对话的本地记录。"},"done":"完成","completedTitle":"对话已删除","cleanupWarning":"对话记录已删除。发现无法识别的历史共享缓存，已保留该文件以避免影响其他对话。","delete":"删除对话","confirmTitle":"永久删除这条对话？","untitled":"未命名对话","description":"将永久删除这条对话的本地消息、日志、缓存和定时提醒，无法撤销。运行中的任务会先停止。","filesNote":"工作目录中的项目文件不会删除。独立分支和共享附件保留。","cancel":"取消","confirm":"永久删除","pending":"正在停止任务并删除…","failed":"删除失败","invalidResponse":"未收到这条对话的有效删除结果，请刷新后核对。","retry":"重试删除","unsupported":"当前 DSH 版本不支持安全删除，请查看插件说明。"}});
   },
 });

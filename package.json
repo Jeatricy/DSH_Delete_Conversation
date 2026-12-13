@@ -1,7 +1,7 @@
 {
   "name": "dsh-delete-conversation",
-  "version": "1.0.4",
-  "description": "Permanently delete DSH conversations from a button beside Archive.",
+  "version": "1.0.5",
+  "description": "Permanently delete local conversation history after confirmation from the DSH conversation list or More menu.",
   "type": "module",
   "license": "MIT",
   "os": [
@@ -16,7 +16,7 @@
   "bugs": "https://github.com/Jeatricy/DSH_Delete_Conversation/issues",
   "engines": {
     "node": ">=22",
-    "dsh": "0.2.1-rc.3 || 0.2.1-rc.5 || 0.2.2-rc.1 || 0.2.2-rc.3 || 0.2.2-rc.5"
+    "dsh": "0.2.1-rc.3 || 0.2.1-rc.5 || 0.2.2-rc.1 || 0.2.2-rc.3 || 0.2.2-rc.5 || 0.3.0-rc.1"
   },
   "exports": {
     ".": "./index.js",

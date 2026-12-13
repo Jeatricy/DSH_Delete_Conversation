@@ -4,7 +4,7 @@ import { resolve, join, dirname, basename } from 'node:path';
 import * as nodeFs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
-import { createHostAdapter, findLifecycleDisposer, checkedSessionDirectory, removeProjectionCacheCopies } from '../src/host-adapter.js';
+import { createHostAdapter, findLifecycleDisposer, checkedSessionDirectory, removeProjectionCacheCopies, SUPPORTED_DSH_VERSIONS } from '../src/host-adapter.js';
 
 const EFFECT = Symbol.for('cordis.effect');
 function fixture({ live = true, badDisposer = false, lockBusy = false } = {}) {
@@ -56,7 +56,7 @@ function fixture({ live = true, badDisposer = false, lockBusy = false } = {}) {
       if (lockBusy) throw Object.assign(new Error('owned by another process'), { name: 'SessionAlreadyOwnedError' });
       assert.equal(writers.has(id), false);
       events.push('lock'); lease = true;
-      return { async close() { if (lease) events.push('lock-close'); lease = false; } };
+      return { header: { ...header }, async close() { if (lease) events.push('lock-close'); lease = false; } };
     },
     async create() {},
     memoizeStoredLog(key, value) { this.coldLogMemo.set(key, value); }
@@ -97,6 +97,7 @@ function fixture({ live = true, badDisposer = false, lockBusy = false } = {}) {
     sessionController: { agents: { async resolve() { return { agent }; } } },
     get(key) { return this[key]; },
     on() { return () => {}; },
+    async parallel(name, input) { assert.equal(name, 'workspace/session-stop'); assert.deepEqual(input, { sessionId: id }); events.push('stop'); },
     emit(name, key) { assert.equal(name, 'api-session/removed'); assert.equal(key, id); events.push('removed'); }
   };
   return { id, root, dir, header, ctx, agent, disposer, fs, events, cacheRecords, scheduleTasks,
@@ -381,7 +382,12 @@ for (const version of ['0.2.1-rc.3', '0.2.1-rc.5']) {
   });
 }
 
-for (const version of ['0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5']) {
+test('manifest and runtime adapter admit the same exact DSH versions', async () => {
+  const manifest = JSON.parse(await nodeFs.readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.deepEqual(manifest.engines.dsh.split(' || '), SUPPORTED_DSH_VERSIONS);
+});
+
+for (const version of ['0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5', '0.3.0-rc.1']) {
 test(`DSH ${version} removes only schedules targeting the deleted session within the schedule queue`, async t => {
   const f = await versionFixture(t, version);
   const tasks = new Map([
@@ -410,6 +416,7 @@ test(`DSH ${version} removes only schedules targeting the deleted session within
   try {
     const result = await adapter.deleteSession(f.id);
     assert.equal(result.deleted, true);
+    assert.equal(f.events[0], version === '0.3.0-rc.1' ? 'stop' : 'archive');
     assert.deepEqual([...tasks.keys()], ['foreign', 'recurring']);
     assert.throws(() => f.ctx.schedule.validateTarget({ kind: 'session', sessionId: f.id }), { code: 'session-deleting' });
     await f.ctx.schedule.validateTarget(tasks.get('foreign').target);
@@ -417,6 +424,68 @@ test(`DSH ${version} removes only schedules targeting the deleted session within
   assert.equal(f.ctx.schedule.validateTarget, validateTarget);
 });
 }
+
+test('0.3.0-rc.1 stops activity without archiving, blocks new work and refuses a failed stop', async t => {
+  const f = await versionFixture(t, '0.3.0-rc.1');
+  delete f.ctx.schedule;
+  const originalSend = f.agent.send;
+  const stop = f.ctx.parallel;
+  f.ctx.parallel = async (...args) => {
+    await stop(...args);
+    assert.throws(() => f.agent.send(), { code: 'session-deleting' });
+    assert.throws(() => f.ctx.sessionController.agents.resolve(f.id), { code: 'session-deleting' });
+    throw new Error('stop failed');
+  };
+  const adapter = await createHostAdapter(f.ctx, f.options);
+  try {
+    await assert.rejects(adapter.deleteSession(f.id), /stop failed/);
+    assert.equal(adapter.isDeleted(f.id), false);
+    assert.equal(f.agent.send, originalSend);
+    assert.equal(f.onDisk(), true);
+    assert.deepEqual(f.events, ['stop']);
+    f.ctx.parallel = stop;
+    await adapter.deleteSession(f.id);
+    assert.deepEqual(f.events.slice(1, 4), ['stop', 'children-drain', 'lifecycle']);
+    assert.equal(f.events.includes('archive'), false);
+  } finally { await adapter.dispose(); }
+});
+
+test('0.3.0-rc.1 refuses missing stop support before patching services', async t => {
+  const f = await versionFixture(t, '0.3.0-rc.1');
+  delete f.ctx.parallel;
+  await assertVersionRefusal(f, /parallel/);
+});
+
+test('an attached session without a live owner or a child session cannot be deleted', async () => {
+  for (const reason of ['unsupported-host', 'child-session']) {
+    const f = fixture();
+    if (reason === 'unsupported-host') f.ctx.agents.get = () => undefined;
+    else f.header.origin = 'subagent';
+    const adapter = await createHostAdapter(f.ctx, f.options);
+    try {
+      await assert.rejects(adapter.deleteSession(f.id), { code: reason });
+      assert.deepEqual(f.events, []);
+      assert.equal(f.onDisk(), true);
+    } finally { await adapter.dispose(); }
+  }
+});
+
+test('a changed session under the deletion lease is not removed', async () => {
+  const f = fixture({ live: false });
+  const open = f.ctx.sessionPersistence.open;
+  f.ctx.sessionPersistence.open = async (...args) => {
+    const handle = await open(...args);
+    handle.header.createdAt++;
+    return handle;
+  };
+  const adapter = await createHostAdapter(f.ctx, f.options);
+  try {
+    await assert.rejects(adapter.deleteSession(f.id), { code: 'session-changed' });
+    assert.deepEqual(f.events, ['lock', 'lock-close']);
+    assert.equal(f.onDisk(), true);
+    assert.equal(adapter.isDeleted(f.id), false);
+  } finally { await adapter.dispose(); }
+});
 
 test('DSH 0.2.2-rc.3 uses the host schedule queue instead of retired per-session methods', async t => {
   const f = await versionFixture(t, '0.2.2-rc.3');
@@ -454,7 +523,7 @@ test('DSH 0.2.2-rc.3 deletes without a schedule service and leaves other convers
 });
 
 test('real manifests reject unverified rc.2, rc.4, stable, future and missing versions', async t => {
-  for (const version of ['0.2.1-rc.4', '0.2.1', '0.2.2-rc.2', '0.2.2-rc.4', '0.2.2', '0.2.2-rc.6', undefined]) {
+  for (const version of ['0.2.1-rc.4', '0.2.1', '0.2.2-rc.2', '0.2.2-rc.4', '0.2.2', '0.2.2-rc.6', '0.3.0-alpha.1', '0.3.0-rc.2', '0.3.0', undefined]) {
     await t.test(String(version), async t => {
       const f = await versionFixture(t);
       await nodeFs.writeFile(f.manifests.get('dsh-storage-json'), JSON.stringify({ name: '@deepseek-ai/dsh-storage-json', version }));

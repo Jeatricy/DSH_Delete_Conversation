@@ -40,21 +40,26 @@ export function createClientPlugin(React, dictionaries) {
         for (const listener of listeners) listener();
       };
       const request = (sessionId, displayTitle) => {
-        if (current?.pending) return;
+        if (current) return;
         publish({ sessionId, displayTitle, pending: false, error: null });
       };
       const close = () => { if (!current?.pending) publish(null); };
-      const confirm = async () => {
-        if (!current || current.pending) return;
-        const target = current;
+      const confirm = async (target, t) => {
+        if (target !== current || target.pending || target.completed) return;
         publish({ ...target, pending: true, error: null });
         try {
           const result = await ctx.connection.rpc.call('/api', 'dsh-delete-conversation/delete', {
             sessionId: target.sessionId,
             confirm: true,
           });
-          if (!result?.ok) throw new Error(result?.error?.message || 'Invalid deletion response');
-          const warnings = result.value?.warnings ?? [];
+          if (disposed) return;
+          if (result?.ok !== true || result.value?.deleted !== true || result.value.sessionId !== target.sessionId) {
+            throw new Error(result?.error?.message || t('invalidResponse'));
+          }
+          const warnings = result.value.warnings ?? [];
+          if (!Array.isArray(warnings) || warnings.some(item => typeof item?.message !== 'string')) {
+            throw new Error(t('invalidResponse'));
+          }
           publish(warnings.length ? { ...target, pending: false, completed: true, warnings, error: null } : null);
           // A fresh generation obtains the authoritative catalog after physical deletion.
           ctx.connection.reconnect();
@@ -104,7 +109,7 @@ export function createClientPlugin(React, dictionaries) {
         state.error && h('p', { className: 'dsh-delete-error', role: 'alert' }, `${t('failed')}: ${state.error}`),
         h('div', { className: 'dsh-delete-footer' },
           h('button', { ref: cancel, type: 'button', disabled: state.pending, onClick: close }, t(state.completed ? 'done' : 'cancel')),
-          !state.completed && h('button', { type: 'button', className: 'dsh-delete-confirm', disabled: state.pending, onClick: confirm }, t(state.error ? 'retry' : 'confirm'))));
+          !state.completed && h('button', { type: 'button', className: 'dsh-delete-confirm', disabled: state.pending, onClick: () => confirm(state, t) }, t(state.error ? 'retry' : 'confirm'))));
       }
       function Overlay({ t }) {
         const state = React.useSyncExternalStore(subscribe, snapshot, snapshot);
