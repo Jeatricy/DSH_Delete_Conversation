@@ -11,7 +11,8 @@ import { createHash, randomUUID } from 'node:crypto';
 // and workspace's header-only indexes. Never synthesize lifecycle events.
 // 0.2.2 moved schedules to the host-level service: tasks are selected by delivery
 // target inside the schedule write queue and removed through `removeRows`.
-const HOST_SCHEDULE_VERSIONS = new Set(['0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5', '0.3.0-rc.1']);
+const STOP_WITHOUT_ARCHIVE_VERSIONS = new Set(['0.3.0-rc.1', '0.3.0-rc.2']);
+const HOST_SCHEDULE_VERSIONS = new Set(['0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5', ...STOP_WITHOUT_ARCHIVE_VERSIONS]);
 export const SUPPORTED_DSH_VERSIONS = Object.freeze(['0.2.1-rc.3', '0.2.1-rc.5', ...HOST_SCHEDULE_VERSIONS]);
 const ORIGINAL = Symbol.for('cordis.original');
 const EFFECT = Symbol.for('cordis.effect');
@@ -274,7 +275,7 @@ export async function createHostAdapter(ctx, options = {}) {
   if ((options.platform ?? process.platform) !== 'win32') refuse('Conversation deletion currently supports Windows only.');
   const hostVersion = await (options.verifyVersion ?? verifyHostVersion)(ctx);
   const hostSchedule = HOST_SCHEDULE_VERSIONS.has(hostVersion);
-  const stopWithoutArchive = hostVersion === '0.3.0-rc.1';
+  const stopWithoutArchive = STOP_WITHOUT_ARCHIVE_VERSIONS.has(hostVersion);
   if (stopWithoutArchive) method(ctx, 'parallel');
   const fs = options.fs ?? nodeFs;
   const agents = concrete(ctx.agents);
