@@ -11,7 +11,7 @@ import { createHash, randomUUID } from 'node:crypto';
 // and workspace's header-only indexes. Never synthesize lifecycle events.
 // 0.2.2 moved schedules to the host-level service: tasks are selected by delivery
 // target inside the schedule write queue and removed through `removeRows`.
-const STOP_WITHOUT_ARCHIVE_VERSIONS = new Set(['0.3.0-rc.1', '0.3.0-rc.2']);
+const STOP_WITHOUT_ARCHIVE_VERSIONS = new Set(['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3']);
 const HOST_SCHEDULE_VERSIONS = new Set(['0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5', ...STOP_WITHOUT_ARCHIVE_VERSIONS]);
 export const SUPPORTED_DSH_VERSIONS = Object.freeze(['0.2.1-rc.3', '0.2.1-rc.5', ...HOST_SCHEDULE_VERSIONS]);
 const ORIGINAL = Symbol.for('cordis.original');

@@ -387,7 +387,7 @@ test('manifest and runtime adapter admit the same exact DSH versions', async () 
   assert.deepEqual(manifest.engines.dsh.split(' || '), SUPPORTED_DSH_VERSIONS);
 });
 
-const stopWithoutArchiveVersions = ['0.3.0-rc.1', '0.3.0-rc.2'];
+const stopWithoutArchiveVersions = ['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3'];
 for (const version of ['0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5', ...stopWithoutArchiveVersions]) {
 test(`DSH ${version} removes only schedules targeting the deleted session within the schedule queue`, async t => {
   const f = await versionFixture(t, version);
@@ -526,7 +526,7 @@ test('DSH 0.2.2-rc.3 deletes without a schedule service and leaves other convers
 });
 
 test('real manifests reject unverified candidates, stable, future and missing versions', async t => {
-  for (const version of ['0.2.1-rc.4', '0.2.1', '0.2.2-rc.2', '0.2.2-rc.4', '0.2.2', '0.2.2-rc.6', '0.3.0-alpha.1', '0.3.0-rc.3', '0.3.0', undefined]) {
+  for (const version of ['0.2.1-rc.4', '0.2.1', '0.2.2-rc.2', '0.2.2-rc.4', '0.2.2', '0.2.2-rc.6', '0.3.0-alpha.1', '0.3.0-rc.4', '0.3.0', undefined]) {
     await t.test(String(version), async t => {
       const f = await versionFixture(t);
       await nodeFs.writeFile(f.manifests.get('dsh-storage-json'), JSON.stringify({ name: '@deepseek-ai/dsh-storage-json', version }));

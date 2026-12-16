@@ -27,7 +27,7 @@ test('DSH Desktop: authorize and delete only the selected cold or live session',
   const dsh = createRequire(anchor);
   const { name, version } = dsh('./package.json');
   assert.equal(name, '@deepseek-ai/dsh');
-  assert.match(version, /^0\.3\.0-rc\.[12]$/);
+  assert.match(version, /^0\.3\.0-rc\.[123]$/);
   const { evaluatePluginCompatibility } = dsh('@deepseek-ai/dsh-app-boot');
   assert.equal(evaluatePluginCompatibility(require('../package.json'), {}, version), undefined);
   const { Context } = dsh('@deepseek-ai/cordis');
