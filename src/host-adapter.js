@@ -5,15 +5,17 @@ import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 
 // Compatibility adapter for the verified DSH releases listed below.
-// DSH has no session-delete API.
-// Private boundaries used deliberately: labeled Cordis lifecycle disposer,
-// JSONL tracker/cache, projection-cache write admission, query reconciliation,
-// and workspace's header-only indexes. Never synthesize lifecycle events.
+// DSH 0.4.0 provides workspaceRegistry.deleteSession; earlier releases have no
+// public session-delete API and use the private-boundary adapter below.
+// Private boundaries used deliberately on 0.2/0.3: labeled Cordis lifecycle
+// disposer, JSONL tracker/cache, projection-cache write admission, query
+// reconciliation, and workspace's header-only indexes.
 // 0.2.2 moved schedules to the host-level service: tasks are selected by delivery
 // target inside the schedule write queue and removed through `removeRows`.
+const NATIVE_DELETE_VERSIONS = new Set(['0.4.0-rc.2']);
 const STOP_WITHOUT_ARCHIVE_VERSIONS = new Set(['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3']);
 const HOST_SCHEDULE_VERSIONS = new Set(['0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5', ...STOP_WITHOUT_ARCHIVE_VERSIONS]);
-export const SUPPORTED_DSH_VERSIONS = Object.freeze(['0.2.1-rc.3', '0.2.1-rc.5', ...HOST_SCHEDULE_VERSIONS]);
+export const SUPPORTED_DSH_VERSIONS = Object.freeze(['0.2.1-rc.3', '0.2.1-rc.5', ...HOST_SCHEDULE_VERSIONS, ...NATIVE_DELETE_VERSIONS]);
 const ORIGINAL = Symbol.for('cordis.original');
 const EFFECT = Symbol.for('cordis.effect');
 const PACKAGES = ['dsh-agent-loop', 'dsh-session-persistence-jsonl', 'dsh-workspace',
@@ -274,6 +276,7 @@ export async function removeProjectionCacheCopies(domain, value, fs = nodeFs) {
 export async function createHostAdapter(ctx, options = {}) {
   if ((options.platform ?? process.platform) !== 'win32') refuse('Conversation deletion currently supports Windows only.');
   const hostVersion = await (options.verifyVersion ?? verifyHostVersion)(ctx);
+  if (NATIVE_DELETE_VERSIONS.has(hostVersion)) return createNativeHostAdapter(ctx, options);
   const hostSchedule = HOST_SCHEDULE_VERSIONS.has(hostVersion);
   const stopWithoutArchive = STOP_WITHOUT_ARCHIVE_VERSIONS.has(hostVersion);
   if (stopWithoutArchive) method(ctx, 'parallel');
@@ -379,21 +382,7 @@ export async function createHostAdapter(ctx, options = {}) {
   }
 
   async function removeSpills(id, headers) {
-    if (!spill || typeof spill.root !== 'string') return;
-    const hash = createHash('sha256').update(id).digest('hex').slice(0, 12);
-    if (headers.some(row => row.header.id !== id && createHash('sha256').update(row.header.id).digest('hex').slice(0, 12) === hash)) return;
-    // Only the active provider's root establishes ownership. Other temp roots
-    // can belong to a different profile or process with the same session id.
-    const roots = [resolve(spill.root)];
-    for (const root of roots) {
-      const target = join(root, `session-${hash}`);
-      try {
-        const [rootStat, targetStat] = await Promise.all([fs.lstat(root), fs.lstat(target)]);
-        if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || !targetStat.isDirectory() || targetStat.isSymbolicLink()) continue;
-        if (await fs.realpath(target) !== join(await fs.realpath(root), `session-${hash}`)) continue;
-        await fs.rm(target, { recursive: true, force: true });
-      } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    }
+    return removeSessionSpills(spill, fs, id, headers);
   }
   async function cleanupMetadata(id, plan) {
     if (schedule && hostSchedule) {
@@ -534,5 +523,300 @@ export async function createHostAdapter(ctx, options = {}) {
       await Promise.allSettled([...pending.values()]);
       for (const restore of undo.reverse()) restore();
     }
+  };
+}
+
+/**
+ * DSH 0.4.0 native deletion path: delegates history, lock and registry removal to
+ * workspaceRegistry.deleteSession. Live holders are released from our
+ * `workspace/session-stop` listener (the registry awaits listeners before taking
+ * write locks). Peripherals without a workspace/session-deleted consumer
+ * (schedules, projection-cache backups, query cache, spill dirs) are cleaned after.
+ */
+async function removeSessionSpills(spill, fs, id, headers) {
+  if (!spill || typeof spill.root !== 'string') return;
+  const hash = createHash('sha256').update(id).digest('hex').slice(0, 12);
+  if (headers.some(row => row.header.id !== id && createHash('sha256').update(row.header.id).digest('hex').slice(0, 12) === hash)) return;
+  // Only the active provider's root establishes ownership. Other temp roots
+  // can belong to a different profile or process with the same session id.
+  const root = resolve(spill.root);
+  const target = join(root, `session-${hash}`);
+  try {
+    const [rootStat, targetStat] = await Promise.all([fs.lstat(root), fs.lstat(target)]);
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || !targetStat.isDirectory() || targetStat.isSymbolicLink()) return;
+    if (await fs.realpath(target) !== join(await fs.realpath(root), `session-${hash}`)) return;
+    await fs.rm(target, { recursive: true, force: true });
+  } catch (error) { if (error.code !== 'ENOENT') throw error; }
+}
+
+async function createNativeHostAdapter(ctx, options = {}) {
+  const fs = options.fs ?? nodeFs;
+  method(ctx, 'parallel');
+  const agents = concrete(ctx.agents);
+  const sessions = concrete(ctx.sessions);
+  const persistence = concrete(ctx.sessionPersistence);
+  const workspace = concrete(ctx.workspaceRegistry);
+  const cache = concrete(ctx.sessionProjectionCache);
+  const query = concrete(ctx.sessionQuery);
+  const domains = concrete(ctx.storageDomain);
+  const schedule = concrete(ctx.get?.('schedule'));
+  const spill = concrete(ctx.get?.('spill'));
+  for (const [object, names] of [
+    [agents, ['get', 'enter']], [sessions, ['get', 'enter']],
+    [persistence, ['stat', 'list', 'capabilities', 'reserveDeletion', 'memoizeStoredLog']],
+    [workspace, ['deleteSession', 'list']], [cache, ['put']], [query, ['observeSession']],
+    [domains, ['get']],
+  ]) for (const name of names) method(object, name);
+  if (persistence.capabilities()?.delete !== true) refuse('Session persistence cannot permanently delete on this DSH build.');
+  if (!(query._observations?.cache instanceof Map) || typeof query._observations?.store !== 'function'
+      || typeof query._serialized !== 'function' || typeof query._ensureReady !== 'function'
+      || typeof query._reconcile !== 'function') {
+    refuse('Unsupported query cache or index bookkeeping.');
+  }
+  const projectionDomain = domains.get('session_projcache');
+  if (!projectionDomain?.table || !projectionDomain.table('sessions')?.delete) refuse('Projection cache domain is unavailable.');
+  method(projectionDomain, 'enqueue');
+  projectionCachePaths(projectionDomain);
+  if (schedule) for (const name of ['catalog', 'serialize', 'removeRows', 'validateTarget']) method(schedule, name);
+
+  const pending = new Map();
+  const blocked = new Set();
+  const completed = new Map();
+  const activeTouches = new Map();
+  const undo = [];
+  let closed = false;
+  const deletedError = id => new DeleteSessionError('session-deleting', `Conversation ${id} is being deleted or has been deleted.`);
+  function admit(id) { if (blocked.has(id)) throw deletedError(id); }
+  function patch(object, name, make) {
+    const descriptor = Object.getOwnPropertyDescriptor(object, name);
+    const original = object[name];
+    const replacement = make(original);
+    Object.defineProperty(object, name, { value: replacement, configurable: true, writable: true });
+    undo.push(() => {
+      if (object[name] !== replacement) return;
+      if (descriptor) Object.defineProperty(object, name, descriptor);
+      else delete object[name];
+    });
+  }
+
+  function disposeLiveAgent(agent) {
+    const id = agent?.id;
+    if (!id) throw new Error('Live agent is missing an id.');
+    const labels = new Set();
+    const collect = (fiber, label) => {
+      for (const dispose of fiber?._disposables ?? []) {
+        if (typeof dispose === 'function' && dispose[EFFECT]?.label === label) labels.add(dispose);
+      }
+      return [...labels];
+    };
+    const scopeLabels = new Set();
+    for (const dispose of agent.loopCtx?.fiber?._disposables ?? []) {
+      if (typeof dispose === 'function' && dispose[EFFECT]?.label === `agentLoop.scope(${id})`) scopeLabels.add(dispose);
+    }
+    if (scopeLabels.size !== 1) throw new Error(`Cannot identify one lifecycle scope disposer for ${id}.`);
+    const ownerLabels = new Set();
+    const fibers = [agent.loopCtx?.fiber, agents.ctx?.fiber, concrete(ctx.agents)?.ctx?.fiber];
+    const seenFibers = new Set();
+    for (const fiber of fibers) {
+      if (!fiber || seenFibers.has(fiber)) continue;
+      seenFibers.add(fiber);
+      for (const dispose of collect(fiber, `agentLoop.lifecycle(${id})`)) ownerLabels.add(dispose);
+    }
+    const scopeDisposer = [...scopeLabels][0];
+    return async () => {
+      await scopeDisposer();
+      for (const dispose of ownerLabels) await dispose();
+    };
+  }
+
+  try {
+    patch(persistence, 'open', original => function(id, ...args) { admit(id); return Reflect.apply(original, this, [id, ...args]); });
+    patch(persistence, 'create', original => function(header, ...args) { admit(header?.id); return Reflect.apply(original, this, [header, ...args]); });
+    patch(persistence, 'memoizeStoredLog', original => function(id, ...args) {
+      if (!blocked.has(id)) return Reflect.apply(original, this, [id, ...args]);
+    });
+    for (const object of [agents, sessions]) patch(object, 'enter', original => function(value, ...args) {
+      admit(value?.id); return Reflect.apply(original, this, [value, ...args]);
+    });
+    patch(cache, 'put', original => function(id, ...args) {
+      return blocked.has(id) ? Promise.resolve() : Reflect.apply(original, this, [id, ...args]);
+    });
+    patch(query._observations, 'store', original => function(id, ...args) {
+      if (!blocked.has(id)) return Reflect.apply(original, this, [id, ...args]);
+    });
+    patch(query, 'observeSession', original => async function(id, ...args) {
+      admit(id);
+      const observation = await Reflect.apply(original, this, [id, ...args]);
+      if (blocked.has(id)) { observation?.[Symbol.dispose]?.(); throw deletedError(id); }
+      return observation;
+    });
+    if (schedule) {
+      patch(schedule, 'validateTarget', original => function(target, ...args) {
+        if (target?.sessionId !== undefined) admit(target.sessionId);
+        return Reflect.apply(original, this, [target, ...args]);
+      });
+    }
+    undo.push(ctx.on('agent/pre-step', (payload, next) => blocked.has(payload.agent.id) ? Promise.resolve({ kind: 'reject' }) : next()));
+    undo.push(ctx.on('workspace/session-stop', async ({ sessionIds }) => {
+      if (!Array.isArray(sessionIds) || sessionIds.length === 0) return;
+      const rootId = sessionIds.find(sid => activeTouches.has(sid));
+      if (!rootId) return;
+      const touched = activeTouches.get(rootId);
+      const work = [];
+      for (const sid of sessionIds) {
+        if (!isSupportedSessionId(sid)) continue;
+        touched?.add(sid);
+        blocked.add(sid);
+        const live = agents.get(sid);
+        if (live) work.push(disposeLiveAgent(live)().then(async () => {
+          if (agents.get(sid) || sessions.get(sid) || persistence.tracker?.writers?.has(sid)) {
+            throw new Error(`Session ${sid} resources did not finish stopping.`);
+          }
+        }));
+      }
+      await Promise.all(work);
+    }));
+  } catch (error) {
+    for (const restore of undo.reverse()) restore();
+    throw error;
+  }
+
+  async function cleanupNative(deletedIds) {
+    const deletedSet = new Set(deletedIds);
+    const warnings = [];
+    let cacheBackupsRemoved = 0;
+    let legacyCacheRecordRemoved = false;
+    const recordWarning = (code, error) => {
+      warnings.push({ code, message: `${code}: ${error instanceof Error ? error.message : String(error)}` });
+    };
+    if (schedule) {
+      try {
+        await schedule.serialize(async () => {
+          const ids = (await schedule.catalog()).filter(task => task?.target && deletedSet.has(task.target.sessionId))
+            .map(task => task.record?.id ?? task.id);
+          await schedule.removeRows(ids, 'Conversation schedule cleanup failed', true);
+        });
+      } catch (error) { recordWarning('schedule-cleanup-skipped', error); }
+    }
+    try {
+      for (const sid of deletedIds) {
+        await projectionDomain.table('sessions').delete(sid);
+        const copies = await projectionDomain.enqueue(() => removeProjectionCacheCopies(projectionDomain, sid, fs));
+        cacheBackupsRemoved += copies.backupFilesRemoved;
+        legacyCacheRecordRemoved = legacyCacheRecordRemoved || copies.legacyRecordRemoved;
+        warnings.push(...copies.warnings);
+      }
+    } catch (error) { recordWarning('cache-cleanup-incomplete', error); }
+    try {
+      for (const sid of deletedIds) {
+        persistence.coldLogMemo?.delete?.(sid);
+        query._observations.cache.delete(sid);
+      }
+      await query._serialized(undefined, async () => { await query._ensureReady(undefined); await query._reconcile(undefined); });
+    } catch (error) { recordWarning('query-reconcile-incomplete', error); }
+    try {
+      const remainingHeaders = await persistence.list();
+      for (const sid of deletedIds) await removeSessionSpills(spill, fs, sid, remainingHeaders);
+    } catch (error) { recordWarning('spill-cleanup-incomplete', error); }
+    for (const warning of warnings) ctx.logger?.warn?.(warning.message);
+    return { cacheBackupsRemoved, legacyCacheRecordRemoved, warnings };
+  }
+
+  async function performNative(id) {
+    const snapshot = await persistence.stat(id);
+    const live = agents.get(id);
+    const header = live?.session.header ?? snapshot?.header;
+    if (!header) throw new DeleteSessionError('session-not-found', 'Conversation does not exist.');
+    if (header.id !== id || (live && live.id !== id)) refuse('Conversation identity does not match the requested id.');
+    if (header.origin === 'subagent') throw new DeleteSessionError('child-session', 'Delete the parent conversation from its conversation menu; direct child deletion is unsupported.');
+
+    const listed = await persistence.list();
+    const allHeaders = new Map();
+    for (const row of listed) {
+      const h = row?.header ?? row;
+      if (h?.id) allHeaders.set(h.id, h);
+    }
+    for (const s of sessions.list?.() ?? []) if (s?.header?.id) allHeaders.set(s.header.id, s.header);
+    for (const a of agents.list?.() ?? []) if (a?.session?.header?.id) allHeaders.set(a.session.header.id, a.session.header);
+    const childrenOf = new Map();
+    for (const h of allHeaders.values()) {
+      if (!h.parentSession || h.id === h.parentSession) continue;
+      if (!childrenOf.has(h.parentSession)) childrenOf.set(h.parentSession, []);
+      childrenOf.get(h.parentSession).push(h.id);
+    }
+    const beforeDescendants = new Set();
+    const queue = [id];
+    for (let index = 0; index < queue.length; index++) {
+      for (const child of childrenOf.get(queue[index]) ?? []) {
+        if (child === id || beforeDescendants.has(child)) continue;
+        beforeDescendants.add(child);
+        queue.push(child);
+      }
+    }
+    const wasLive = new Set([...allHeaders.keys()].filter(sid => !!agents.get(sid)));
+    const touched = new Set([id]);
+    activeTouches.set(id, touched);
+    for (const sid of touched) blocked.add(sid);
+    let deletedIds;
+    try {
+      deletedIds = await workspace.deleteSession(id);
+      if (!Array.isArray(deletedIds) || !deletedIds.includes(id)) {
+        throw new Error(`workspaceRegistry.deleteSession returned an unexpected result: ${JSON.stringify(deletedIds)}`);
+      }
+    } catch (cause) {
+      for (const sid of touched) {
+        let stillThere = false;
+        try { stillThere = (await persistence.stat(sid)) !== undefined || !!agents.get(sid); } catch { stillThere = true; }
+        if (stillThere) blocked.delete(sid);
+        else blocked.add(sid);
+      }
+      if (cause instanceof DeleteSessionError) throw cause;
+      const name = cause?.name;
+      if (name === 'WorkspaceUnknownSessionError') throw new DeleteSessionError('session-not-found', 'Conversation does not exist.', { cause });
+      if (name === 'WorkspaceSessionDeleteOriginError') throw new DeleteSessionError('child-session', 'Delete the parent conversation from its conversation menu; direct child deletion is unsupported.', { cause });
+      if (name === 'SessionAlreadyOwnedError' || name === 'WorkspaceSessionReleaseTimeoutError') {
+        throw new DeleteSessionError('session-busy', 'Conversation is still busy or stopping; retry deletion after it finishes.', { cause });
+      }
+      if (name === 'WorkspaceSessionDeleteUnsupportedError') throw new DeleteSessionError('unsupported-host', cause.message, { cause });
+      throw new DeleteSessionError('delete-failed', cause?.message || String(cause), { cause });
+    } finally {
+      activeTouches.delete(id);
+    }
+
+    const deletedSet = new Set(deletedIds);
+    for (const sid of deletedIds) blocked.add(sid);
+    const preservedDescendants = [...beforeDescendants].filter(sid => !deletedSet.has(sid)).length;
+    const cleanup = await cleanupNative(deletedIds);
+    for (const sid of deletedIds) {
+      if (wasLive.has(sid)) continue; // session/disposed already emitted api-session/removed for live holders.
+      try { ctx.emit('api-session/removed', sid); } catch (error) {
+        ctx.logger?.warn?.(`Conversation deleted, but removal notification failed: ${String(error)}`);
+      }
+    }
+    const result = {
+      sessionId: id, deleted: true, preservedDescendants, sharedAttachmentsRetained: true,
+      cacheBackupsRemoved: cleanup.cacheBackupsRemoved, legacyCacheRecordRemoved: cleanup.legacyCacheRecordRemoved,
+      ...(cleanup.warnings.length ? { warnings: cleanup.warnings } : {}),
+    };
+    completed.set(id, result);
+    return result;
+  }
+
+  return {
+    deleteSession(value) {
+      const id = sessionId(value);
+      if (closed) return Promise.reject(new DeleteSessionError('adapter-stopping', 'Deletion plugin is stopping.'));
+      if (completed.has(id)) return Promise.resolve(completed.get(id));
+      if (pending.has(id)) return pending.get(id);
+      const operation = performNative(id).finally(() => pending.delete(id));
+      pending.set(id, operation);
+      return operation;
+    },
+    isDeleted(id) { return blocked.has(id); },
+    async dispose() {
+      closed = true;
+      await Promise.allSettled([...pending.values()]);
+      for (const restore of undo.reverse()) restore();
+    },
   };
 }

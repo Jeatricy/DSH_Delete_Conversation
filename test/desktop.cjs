@@ -11,8 +11,9 @@ test('DSH Desktop: authorize and delete only the selected cold or live session',
   assert.ok(process.versions.electron && process.env.DSH_INSTALL_DIR, 'Use the DSH Desktop runtime');
   const temp = resolve(tmpdir());
   const root = await fs.mkdtemp(join(temp, 'dsh-delete-desktop-'));
-  let ctx;
+  let ctx, liveHandle;
   t.after(async () => {
+    await liveHandle?.dispose();
     await ctx?.fiber.dispose();
     assert.equal(dirname(root), temp);
     assert.match(basename(root), /^dsh-delete-desktop-[A-Za-z0-9]+$/);
@@ -27,7 +28,8 @@ test('DSH Desktop: authorize and delete only the selected cold or live session',
   const dsh = createRequire(anchor);
   const { name, version } = dsh('./package.json');
   assert.equal(name, '@deepseek-ai/dsh');
-  assert.match(version, /^0\.3\.0-rc\.[123]$/);
+  assert.ok(['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.4.0-rc.2'].includes(version), `Untested DSH ${version}`);
+  const native = version.startsWith('0.4.');
   const { evaluatePluginCompatibility } = dsh('@deepseek-ai/dsh-app-boot');
   assert.equal(evaluatePluginCompatibility(require('../package.json'), {}, version), undefined);
   const { Context } = dsh('@deepseek-ai/cordis');
@@ -58,27 +60,72 @@ test('DSH Desktop: authorize and delete only the selected cold or live session',
   assert.equal(resolve(ctx.sessionPersistence.root), sessions);
   const workspace = await ctx.workspaceRegistry.create(project, 'Disposable test project');
   const locations = new Map();
-  for (const id of ['cold', 'foreign', 'child']) {
+  const fixtureIds = ['cold', 'foreign', 'child', ...(native ? ['rewind-child'] : [])];
+  for (const id of fixtureIds) {
     const header = { id, version: SESSION_FORMAT_VERSION, createdAt: Date.now(), cwd: project, isSeeded: false,
-      ...(id === 'child' ? { origin: 'subagent', parentSession: 'cold' } : {}) };
+      ...(id === 'child' ? { origin: 'subagent', parentSession: 'cold' } : {}),
+      ...(id === 'rewind-child' ? { origin: 'rewind', parentSession: 'cold' } : {}) };
     const handle = await ctx.sessionPersistence.create(header);
     await handle.flush();
     await handle.close();
     locations.set(id, ctx.sessionPersistence.locate(header).path);
     await workspace.attachSession(id);
   }
-  // A live conversation belongs to a plugin fiber, not the root context.
+
   let agent;
-  await ctx.plugin({ name: 'test-owner', inject: ['agentLoop'], async apply(owner) {
-    agent = await owner.agentLoop.create('live', {}, { cwd: project });
-  } });
+  if (native) {
+    // A turn that stays running until cancelled proves deletion stops live work.
+    const { LlmAdapter } = dsh('@deepseek-ai/dsh-llm');
+    class HangingAdapter extends LlmAdapter {
+      providerRetryPolicy() {
+        return { mode: 'normal', retryableCodes: [], maxRetries: 0, initialDelayMs: 1000, maxDelayMs: 1000, jitterRatio: 0 };
+      }
+      async *stream(request) {
+        yield { type: 'block-start', index: 0, blockType: 'text' };
+        yield { type: 'text-delta', index: 0, text: 'in-progress reply' };
+        await new Promise(resolve => {
+          if (request.signal?.aborted) return resolve();
+          const timer = setTimeout(done, 30_000);
+          function done() { clearTimeout(timer); resolve(); }
+          request.signal?.addEventListener('abort', done, { once: true });
+        });
+        yield { type: 'finish', reason: { kind: request.signal?.aborted ? 'aborted' : 'stop' } };
+      }
+    }
+    ctx.llm.registerAdapter(['offline-live'], new HangingAdapter());
+    liveHandle = await ctx.agents.create({ sessionId: 'live', agentOptions: { provider: 'offline-live', model: 'offline' }, meta: { cwd: project } });
+    agent = liveHandle.agent;
+    agent.followup({ id: 'msg-live', role: 'user', content: [{ type: 'text', text: 'start running turn' }], source: { kind: 'user' } });
+    for (let i = 0; i < 50 && agent.status !== 'running'; i++) await new Promise(r => setTimeout(r, 20));
+    assert.equal(agent.status, 'running');
+  } else {
+    await ctx.plugin({ name: 'test-owner', inject: ['agentLoop'], async apply(owner) {
+      agent = await owner.agentLoop.create('live', {}, { cwd: project });
+    } });
+  }
   await workspace.attachSession('live');
   await ctx.sessionPersistence.flush();
   locations.set('live', ctx.sessionPersistence.locate(agent.session.header).path);
   for (const path of locations.values()) await fs.access(path);
+
+  const projUnit = ctx.storageDomain.get('session_projcache')?.unit;
+  const cacheTableDir = projUnit ? join(projUnit.dir, 'sessions') : undefined;
+  if (cacheTableDir) {
+    await fs.mkdir(cacheTableDir, { recursive: true });
+    await fs.writeFile(join(cacheTableDir, 'cold.json.bak.202612301200'), 'backup for cold');
+    await fs.writeFile(join(cacheTableDir, 'foreign.json.bak.202612301200'), 'backup for foreign');
+  }
+  if (native) {
+    await ctx.schedule.create({ title: 'On cold', prompt: 'p', timing: { kind: 'after', after_seconds: 3600 }, target: { kind: 'session', sessionId: 'cold' } });
+    await ctx.schedule.create({ title: 'On foreign', prompt: 'p', timing: { kind: 'after', after_seconds: 3600 }, target: { kind: 'session', sessionId: 'foreign' } });
+  }
+
   const stops = [];
   const archives = [];
-  ctx.on('workspace/session-stop', ({ sessionId }) => { stops.push(sessionId); });
+  ctx.on('workspace/session-stop', payload => {
+    if (Array.isArray(payload?.sessionIds)) stops.push(...payload.sessionIds);
+    else if (payload?.sessionId) stops.push(payload.sessionId);
+  });
   ctx.on('workspace/session-archived', ({ sessionId }) => { archives.push(sessionId); });
   await ctx.plugin(require('../index.js'));
   const route = ctx.connection.createSharedFetchHandler('/api');
@@ -91,6 +138,10 @@ test('DSH Desktop: authorize and delete only the selected cold or live session',
   assert.equal((await request('cold', true, 'guest')).status, 403);
   assert.equal((await call('cold', false)).error.code, 'delete/bad-request');
   assert.equal((await call('child')).error.code, 'child-session');
+  if (native) {
+    const beforeSearch = await ctx.sessionQuery.searchEvents({ sessionId: 'live', query: 'start running turn' });
+    assert.ok(beforeSearch.items.length > 0, JSON.stringify(beforeSearch).slice(0, 500));
+  }
   for (const id of ['cold', 'live']) {
     await fs.access(locations.get(id));
     const result = await call(id);
@@ -103,11 +154,36 @@ test('DSH Desktop: authorize and delete only the selected cold or live session',
     assert.equal(workspace.sessionIds.includes(id), false);
     await assert.rejects(fs.access(locations.get(id)), { code: 'ENOENT' });
   }
-  assert.deepEqual(stops, ['live']);
-  assert.deepEqual(archives, []);
+  assert.equal(archives.length, 0);
   assert.equal(await fs.readFile(projectFile, 'utf8'), 'preserve me');
-  for (const id of ['foreign', 'child']) {
-    await fs.access(locations.get(id));
-    assert.ok(workspace.sessionIds.includes(id));
+  if (native) {
+    // DSH 0.4 native deletion set includes subagent children of the deleted root.
+    await assert.rejects(fs.access(locations.get('child')), { code: 'ENOENT' });
+    assert.equal(workspace.sessionIds.includes('child'), false);
+    for (const id of ['foreign', 'rewind-child']) {
+      await fs.access(locations.get(id));
+      assert.ok(workspace.sessionIds.includes(id));
+    }
+    assert.ok(stops.includes('cold') && stops.includes('live'));
+    if (cacheTableDir) {
+      await assert.rejects(fs.access(join(cacheTableDir, 'cold.json.bak.202612301200')), { code: 'ENOENT' });
+      await fs.access(join(cacheTableDir, 'foreign.json.bak.202612301200'));
+    }
+    const remainingTasks = await ctx.schedule.catalog();
+    assert.equal(remainingTasks.length, 1);
+    assert.equal(remainingTasks[0].target.sessionId, 'foreign');
+    let afterSearchItems = [];
+    try {
+      afterSearchItems = (await ctx.sessionQuery.searchEvents({ sessionId: 'live', query: 'start running turn' })).items;
+    } catch (error) {
+      assert.equal(error.code, 'SESSION_QUERY_SESSION_NOT_FOUND', String(error));
+    }
+    assert.equal(afterSearchItems.length, 0, JSON.stringify(afterSearchItems).slice(0, 500));
+  } else {
+    assert.deepEqual(stops, ['live']);
+    for (const id of ['foreign', 'child']) {
+      await fs.access(locations.get(id));
+      assert.ok(workspace.sessionIds.includes(id));
+    }
   }
 });

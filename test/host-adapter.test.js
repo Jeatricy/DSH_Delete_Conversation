@@ -526,7 +526,7 @@ test('DSH 0.2.2-rc.3 deletes without a schedule service and leaves other convers
 });
 
 test('real manifests reject unverified candidates, stable, future and missing versions', async t => {
-  for (const version of ['0.2.1-rc.4', '0.2.1', '0.2.2-rc.2', '0.2.2-rc.4', '0.2.2', '0.2.2-rc.6', '0.3.0-alpha.1', '0.3.0-rc.4', '0.3.0', undefined]) {
+  for (const version of ['0.2.1-rc.4', '0.2.1', '0.2.2-rc.2', '0.2.2-rc.4', '0.2.2', '0.2.2-rc.6', '0.3.0-alpha.1', '0.3.0-rc.4', '0.3.0', '0.4.0-alpha.1', '0.4.0-rc.1', '0.4.0-rc.3', '0.4.0', undefined]) {
     await t.test(String(version), async t => {
       const f = await versionFixture(t);
       await nodeFs.writeFile(f.manifests.get('dsh-storage-json'), JSON.stringify({ name: '@deepseek-ai/dsh-storage-json', version }));
@@ -656,4 +656,258 @@ test('supported real versions still refuse unknown service and lifecycle structu
       assert.equal(f.onDisk(), true);
     } finally { await adapter.dispose(); }
   });
+});
+
+async function nativeFixture(t) {
+  const v = await versionFixture(t, '0.4.0-rc.2');
+  const cache = await cacheFixture(t);
+  const events = [];
+  const headers = new Map();
+  const stored = new Map();
+  const writers = new Map();
+  const liveAgents = new Map();
+  const liveSessions = new Map();
+  const listeners = new Map();
+  const deletedCacheKeys = [];
+  const put = (id, extra = {}) => {
+    const header = { id, cwd: resolve('virtual-workspace'), version: 4, createdAt: 1, isSeeded: false, ...extra };
+    headers.set(id, header);
+    stored.set(id, true);
+    return header;
+  };
+  put(v.id);
+  put('sub-child', { origin: 'subagent', parentSession: v.id });
+  put('rewind-child', { origin: 'rewind', parentSession: v.id });
+  put('foreign');
+  const ownerDisposables = [];
+  const agentsMock = {
+    ctx: { fiber: { _disposables: ownerDisposables } },
+    get: sid => liveAgents.get(sid),
+    list: () => [...liveAgents.values()],
+    enter(value) { liveAgents.set(value.id, value); },
+  };
+  const sessionsMock = {
+    get: sid => liveSessions.get(sid),
+    list: () => [...liveSessions.values()],
+    enter(value) { liveSessions.set(value.id, value); },
+  };
+  const makeLive = id => {
+    const session = { id, header: headers.get(id) };
+    const dispose = async () => {
+      events.push(`dispose:${id}`);
+      liveAgents.delete(id);
+      liveSessions.delete(id);
+      writers.delete(id);
+    };
+    dispose[EFFECT] = { label: `agentLoop.scope(${id})`, children: [{ label: 'ctx.plugin()' }] };
+    const ownerDispose = async () => { events.push(`owner:${id}`); };
+    ownerDispose[EFFECT] = { label: `agentLoop.lifecycle(${id})` };
+    const agent = { id, session, loopCtx: { fiber: { _disposables: [dispose] } } };
+    liveAgents.set(id, agent);
+    liveSessions.set(id, session);
+    writers.set(id, {});
+    ownerDisposables.push(ownerDispose);
+    return agent;
+  };
+  const persistence = {
+    root: resolve('virtual-sessions'), tracker: { writers }, coldLogMemo: new Map(),
+    capabilities: () => ({ delete: true }),
+    async stat(id) { return headers.has(id) && stored.get(id) ? { header: headers.get(id) } : undefined; },
+    async list() { return [...headers.values()].filter(h => stored.get(h.id)).map(header => ({ header })); },
+    async open(id) {
+      if (writers.has(id)) throw Object.assign(new Error('owned'), { name: 'SessionAlreadyOwnedError' });
+      writers.set(id, {});
+      return { header: headers.get(id), async close() { writers.delete(id); } };
+    },
+    async create(header) { headers.set(header.id, header); stored.set(header.id, true); },
+    memoizeStoredLog(key, value) { this.coldLogMemo.set(key, value); },
+    async reserveDeletion(id) {
+      if (writers.has(id)) throw Object.assign(new Error(`session "${id}" is already owned`), { name: 'SessionAlreadyOwnedError' });
+      return { async delete() { stored.set(id, false); }, async release() {} };
+    },
+  };
+  const ctx = v.ctx;
+  const projectionDomain = {
+    unit: cache.domain.unit,
+    enqueue: cache.domain.enqueue,
+    table: () => ({ async delete(key) { deletedCacheKeys.push(key); } }),
+  };
+  Object.assign(ctx, {
+    agents: agentsMock, sessions: sessionsMock, sessionPersistence: persistence,
+    workspaceRegistry: {
+      list: () => [],
+      async deleteSession(rootId) {
+        if (!headers.has(rootId) || !stored.get(rootId)) throw Object.assign(new Error('unknown'), { name: 'WorkspaceUnknownSessionError' });
+        const set = [rootId];
+        for (let i = 0; i < set.length; i++) {
+          for (const h of headers.values()) {
+            if (stored.get(h.id) && h.parentSession === set[i] && (h.origin === 'subagent' || h.origin === 'side') && !set.includes(h.id)) set.push(h.id);
+          }
+        }
+        await ctx.parallel('workspace/session-stop', { sessionIds: set });
+        const reservations = [];
+        for (const sid of set) reservations.push(await persistence.reserveDeletion(sid));
+        for (const r of reservations) await r.delete();
+        for (const r of reservations) await r.release();
+        return set;
+      },
+    },
+    sessionProjectionCache: { async put() {} },
+    sessionQuery: {
+      _observations: { cache: new Map([[v.id, 'cached']]), store() {} },
+      async observeSession(id) { return { id, [Symbol.dispose]() {} }; },
+      async _serialized(_signal, job) { return job(); },
+      async _ensureReady() { events.push('query-ready'); },
+      async _reconcile() { events.push('query-reconcile'); },
+    },
+    storageDomain: { get: name => (name === 'session_projcache' ? projectionDomain : undefined) },
+    get(key) { return this[key]; },
+    on(name, fn) {
+      if (!listeners.has(name)) listeners.set(name, new Set());
+      listeners.get(name).add(fn);
+      return () => listeners.get(name)?.delete(fn);
+    },
+    async parallel(name, payload) { await Promise.all([...(listeners.get(name) ?? [])].map(fn => fn(payload))); },
+    emit(name, id) { events.push(`emit:${name}:${id}`); },
+    logger: { warn() {} },
+  });
+  const tasks = [
+    { record: { id: 't-root' }, target: { kind: 'session', sessionId: v.id } },
+    { record: { id: 't-child' }, target: { kind: 'new_once', sessionId: 'sub-child' } },
+    { record: { id: 't-foreign' }, target: { kind: 'session', sessionId: 'foreign' } },
+    { record: { id: 't-new' }, target: { kind: 'new' } },
+  ];
+  ctx.schedule = {
+    async serialize(job) { return job(); },
+    async catalog() { return tasks.slice(); },
+    async removeRows(ids) {
+      for (const id of ids) {
+        const at = tasks.findIndex(item => item.record.id === id);
+        if (at >= 0) tasks.splice(at, 1);
+      }
+    },
+    validateTarget() { return true; },
+  };
+  return { ...v, ctx, persistence, agentsMock, makeLive, liveAgents, liveSessions, writers, headers, stored,
+    listeners, events, tasks, deletedCacheKeys, cache };
+}
+
+test('DSH 0.4.0 native delete releases live holders via session-stop and cleans peripherals only', async t => {
+  const f = await nativeFixture(t);
+  const id = f.headers.keys().next().value;
+  f.makeLive(id);
+  f.makeLive('sub-child');
+  const removedBackups = [`${id}.json.bak.202612301200`, 'sub-child.json.bak.202612301200'];
+  await nodeFs.writeFile(join(f.cache.table, 'foreign.json.bak.202612301200'), 'keep');
+  for (const name of removedBackups) await nodeFs.writeFile(join(f.cache.table, name), name);
+  await nodeFs.writeFile(f.cache.legacy, JSON.stringify({
+    unit: { name: 'session_projcache', version: 7 },
+    tables: { sessions: { [id]: { rows: 1 }, 'sub-child': { rows: 2 }, foreign: { rows: 3 } } },
+  }));
+  const originalOpen = f.persistence.open;
+  const originalValidate = f.ctx.schedule.validateTarget;
+  const adapter = await createHostAdapter(f.ctx, { platform: 'win32' });
+  try {
+    const result = await adapter.deleteSession(id);
+    assert.equal(result.deleted, true);
+    assert.equal(result.sessionId, id);
+    assert.equal(result.preservedDescendants, 1);
+    assert.equal(result.sharedAttachmentsRetained, true);
+    assert.equal(result.cacheBackupsRemoved, 2);
+    assert.equal(result.legacyCacheRecordRemoved, true);
+    assert.equal(result.warnings, undefined);
+
+    assert.equal(f.stored.get(id), false);
+    assert.equal(f.stored.get('sub-child'), false);
+    assert.equal(f.stored.get('rewind-child'), true);
+    assert.equal(f.stored.get('foreign'), true);
+    assert.equal(f.liveAgents.size, 0);
+    assert.equal(f.writers.size, 0);
+    assert.ok(f.events.includes(`dispose:${id}`) && f.events.includes('dispose:sub-child'));
+    assert.ok(f.deletedCacheKeys.includes(id) && f.deletedCacheKeys.includes('sub-child'));
+    assert.equal(f.ctx.sessionQuery._observations.cache.has(id), false);
+    assert.deepEqual(f.tasks.map(task => task.record.id), ['t-foreign', 't-new']);
+    assert.deepEqual(await nodeFs.readdir(f.cache.table), ['foreign.json.bak.202612301200']);
+    const legacy = JSON.parse(await nodeFs.readFile(f.cache.legacy, 'utf8'));
+    assert.deepEqual(Object.keys(legacy.tables.sessions), ['foreign']);
+
+    assert.throws(() => f.persistence.open(id, 'write'), { code: 'session-deleting' });
+    assert.throws(() => f.ctx.schedule.validateTarget({ kind: 'session', sessionId: id }), { code: 'session-deleting' });
+    assert.throws(() => f.agentsMock.enter({ id }), { code: 'session-deleting' });
+    const preStep = [...f.listeners.get('agent/pre-step')][0];
+    assert.deepEqual(await preStep({ agent: { id } }, () => Promise.resolve({ kind: 'accept' })), { kind: 'reject' });
+    assert.deepEqual(await preStep({ agent: { id: 'foreign' } }, () => Promise.resolve({ kind: 'accept' })), { kind: 'accept' });
+
+    assert.deepEqual(await adapter.deleteSession(id), result);
+    assert.equal(f.events.filter(item => item === 'query-reconcile').length, 1);
+    await adapter.dispose();
+    assert.equal(f.persistence.open, originalOpen);
+    assert.equal(f.ctx.schedule.validateTarget, originalValidate);
+    assert.equal(f.listeners.get('workspace/session-stop').size, 0);
+    assert.equal(f.listeners.get('agent/pre-step').size, 0);
+  } finally { await adapter.dispose(); }
+});
+
+test('DSH 0.4.0 cold native deletion emits removal for non-live deleted ids and keeps foreign targets', async t => {
+  const f = await nativeFixture(t);
+  const id = f.headers.keys().next().value;
+  const adapter = await createHostAdapter(f.ctx, { platform: 'win32' });
+  try {
+    const result = await adapter.deleteSession(id);
+    assert.equal(result.deleted, true);
+    assert.equal(result.preservedDescendants, 1);
+    assert.equal(f.stored.get('sub-child'), false);
+    assert.equal(f.stored.get('rewind-child'), true);
+    assert.ok(f.events.includes(`emit:api-session/removed:${id}`));
+    assert.ok(f.events.includes('emit:api-session/removed:sub-child'));
+    assert.equal(f.events.some(item => item.startsWith('dispose:')), false);
+    assert.deepEqual(f.tasks.map(task => task.record.id), ['t-foreign', 't-new']);
+  } finally { await adapter.dispose(); }
+});
+
+test('DSH 0.4.0 maps lock failures to session-busy without deleting and allows retry after unblock', async t => {
+  const f = await nativeFixture(t);
+  const id = f.headers.keys().next().value;
+  f.makeLive(id);
+  const reserve = f.persistence.reserveDeletion;
+  let locked = true;
+  f.persistence.reserveDeletion = async (...args) => {
+    if (locked) throw Object.assign(new Error('locked elsewhere'), { name: 'SessionAlreadyOwnedError' });
+    return reserve.apply(f.persistence, args);
+  };
+  const adapter = await createHostAdapter(f.ctx, { platform: 'win32' });
+  try {
+    await assert.rejects(adapter.deleteSession(id), { code: 'session-busy' });
+    assert.equal(f.stored.get(id), true);
+    assert.equal(adapter.isDeleted(id), false);
+    locked = false;
+    const retry = await adapter.deleteSession(id);
+    assert.equal(retry.deleted, true);
+    assert.equal(f.stored.get(id), false);
+  } finally { await adapter.dispose(); }
+});
+
+test('DSH 0.4.0 refuses direct child deletion and unverified native structures before patching services', async t => {
+  const f = await nativeFixture(t);
+  const adapter = await createHostAdapter(f.ctx, { platform: "win32" });
+  await assert.rejects(adapter.deleteSession('sub-child'), { code: 'child-session' });
+  assert.equal(f.stored.get('sub-child'), true);
+  await adapter.dispose();
+
+  for (const mutate of [
+    f => { f.persistence.capabilities = () => ({ delete: false }); },
+    f => { delete f.ctx.workspaceRegistry.deleteSession; },
+    f => { delete f.ctx.schedule.validateTarget; },
+    f => { delete f.persistence.reserveDeletion; },
+  ]) {
+    const g = await nativeFixture(t);
+    const originalOpen = g.persistence.open;
+    mutate(g);
+    await assert.rejects(createHostAdapter(g.ctx, { platform: "win32" }), { code: 'unsupported-host' });
+    assert.equal(g.persistence.open, originalOpen);
+  }
+
+  const mixed = await nativeFixture(t);
+  await nodeFs.writeFile(mixed.manifests.get('dsh-storage-json'), JSON.stringify({ name: '@deepseek-ai/dsh-storage-json', version: '0.3.0-rc.3' }));
+  await assert.rejects(createHostAdapter(mixed.ctx, { platform: "win32" }), /Mixed active DSH package versions/);
 });
