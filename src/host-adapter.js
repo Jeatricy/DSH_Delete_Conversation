@@ -22,6 +22,52 @@ const PACKAGES = ['dsh-agent-loop', 'dsh-session-persistence-jsonl', 'dsh-worksp
   'dsh-session-projection-cache', 'dsh-session-query-sqlite', 'dsh-storage-domain', 'dsh-storage-json'];
 const concrete = value => value?.[ORIGINAL] ?? value;
 
+/**
+ * Whether sessionQuery can still hold rows that deleting a session must purge.
+ * The shipped 0.4 composition mounts it as ':memory:' + openAt:'never' for
+ * non-search consumers: no index was ever kept, and forcing _ensureReady() on
+ * that configuration builds a throwaway full-corpus index (tens of seconds on
+ * a real profile) only to discard it. Only that provably empty case is skipped;
+ * an opened index or any on-disk path is still reconciled.
+ */
+function queryIndexRetained(query) {
+  return !(query._ready === undefined && query.config?.path === ':memory:');
+}
+
+/**
+ * Remove deleted ids from DSH 0.4's ctx.sessionSearch provider. The provider
+ * has no public delete API; its persistence source owns the transactional row
+ * removal used when a stored session disappears. The index is opened only when
+ * the provider is bound but not yet open, so rows left by an earlier process
+ * are purged too. Absent or disabled providers are simply skipped.
+ */
+async function purgeSessionSearchRows(search, ids) {
+  if (search === undefined) return;
+  let enabled;
+  try { enabled = search.capabilities?.().enabled; }
+  catch (error) {
+    throw new DeleteSessionError('search-index-cleanup-skipped', `Session search provider is unavailable: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
+  if (enabled === false) return;
+  const source = search.binding?.source;
+  if (source === undefined || typeof search.track !== 'function' || typeof search.acquire !== 'function'
+      || typeof source.exclusive !== 'function' || typeof source.forget !== 'function') {
+    throw new DeleteSessionError('search-index-cleanup-skipped', 'Unsupported session search provider structure.');
+  }
+  await search.track((async () => {
+    await search.acquire();
+    if (search.binding?.source !== source) {
+      throw new DeleteSessionError('search-index-cleanup-skipped', 'Session search provider changed during cleanup.');
+    }
+    await source.exclusive(() => {
+      for (const id of ids) {
+        source.forget(id);
+        source.dropped?.delete?.(id);
+      }
+    });
+  })());
+}
+
 export class DeleteSessionError extends Error {
   constructor(code, message, options) {
     super(message, options);
@@ -408,7 +454,7 @@ export async function createHostAdapter(ctx, options = {}) {
     persistence.coldLogMemo.delete(id);
     query._observations.cache.delete(id);
     // Disabled in-memory search has no retained index. An on-disk index must be purged even if search is disabled.
-    if (query._ready !== undefined || (query.config?.path && query.config.path !== ':memory:')) {
+    if (queryIndexRetained(query)) {
       await query._serialized(undefined, async () => { await query._ensureReady(undefined); await query._reconcile(undefined); });
     }
     await removeSpills(id, plan.headers);
@@ -561,6 +607,7 @@ async function createNativeHostAdapter(ctx, options = {}) {
   const domains = concrete(ctx.storageDomain);
   const schedule = concrete(ctx.get?.('schedule'));
   const spill = concrete(ctx.get?.('spill'));
+  const sessionSearch = concrete(ctx.get?.('sessionSearch'));
   for (const [object, names] of [
     [agents, ['get', 'enter']], [sessions, ['get', 'enter']],
     [persistence, ['stat', 'list', 'capabilities', 'reserveDeletion', 'memoizeStoredLog']],
@@ -712,8 +759,13 @@ async function createNativeHostAdapter(ctx, options = {}) {
         persistence.coldLogMemo?.delete?.(sid);
         query._observations.cache.delete(sid);
       }
-      await query._serialized(undefined, async () => { await query._ensureReady(undefined); await query._reconcile(undefined); });
+      if (queryIndexRetained(query)) {
+        await query._serialized(undefined, async () => { await query._ensureReady(undefined); await query._reconcile(undefined); });
+      }
     } catch (error) { recordWarning('query-reconcile-incomplete', error); }
+    try {
+      await purgeSessionSearchRows(sessionSearch, deletedIds);
+    } catch (error) { recordWarning('search-index-cleanup-incomplete', error); }
     try {
       const remainingHeaders = await persistence.list();
       for (const sid of deletedIds) await removeSessionSpills(spill, fs, sid, remainingHeaders);

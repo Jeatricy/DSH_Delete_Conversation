@@ -865,6 +865,49 @@ test('DSH 0.4.0 cold native deletion emits removal for non-live deleted ids and 
   } finally { await adapter.dispose(); }
 });
 
+test('DSH 0.4.0 does not open or rebuild a disabled in-memory query index during deletion', async t => {
+  const f = await nativeFixture(t);
+  // The shipped 0.4 composition mounts sessionQuery as a never-opened
+  // in-memory index. Reconciling it here would read every remaining session
+  // log into a throwaway FTS database on every deletion.
+  f.ctx.sessionQuery.config = { path: ':memory:', openAt: 'never' };
+  delete f.ctx.sessionQuery._ready;
+  const adapter = await createHostAdapter(f.ctx, { platform: 'win32' });
+  try {
+    const result = await adapter.deleteSession(f.headers.keys().next().value);
+    assert.equal(result.deleted, true);
+    assert.equal(f.events.some(item => item === 'query-ready' || item === 'query-reconcile'), false);
+    const preStep = [...f.listeners.get('agent/pre-step')][0];
+    assert.deepEqual(await preStep({ agent: { id: 'foreign' } }, () => Promise.resolve({ kind: 'accept' })), { kind: 'accept' });
+  } finally { await adapter.dispose(); }
+});
+
+test('DSH 0.4.0 purges deleted sessions from the active sessionSearch index', async t => {
+  const f = await nativeFixture(t);
+  const forgotten = [];
+  const opened = [];
+  const source = {
+    dropped: new Set([f.id]),
+    async exclusive(job) { return job(); },
+    forget(id) { forgotten.push(id); },
+  };
+  f.ctx.sessionSearch = {
+    binding: { source },
+    capabilities: () => ({ enabled: true }),
+    track(operation) { return operation; },
+    async acquire() { opened.push('index'); },
+  };
+  const adapter = await createHostAdapter(f.ctx, { platform: 'win32' });
+  try {
+    const result = await adapter.deleteSession(f.id);
+    assert.equal(result.deleted, true);
+    assert.equal(result.warnings, undefined);
+    assert.equal(opened.length, 1);
+    assert.deepEqual(forgotten, [f.id, 'sub-child']);
+    assert.equal(source.dropped.has(f.id), false);
+  } finally { await adapter.dispose(); }
+});
+
 test('DSH 0.4.0 maps lock failures to session-busy without deleting and allows retry after unblock', async t => {
   const f = await nativeFixture(t);
   const id = f.headers.keys().next().value;

@@ -56,6 +56,8 @@ test('DSH Desktop: authorize and delete only the selected cold or live session',
   await mount('storage-domain', { backend: 'json' });
   await mount('session-projection-cache', { writeEveryEvents: 200, writeIntervalMs: 5000 });
   await mount('session-query-sqlite', { path: join(root, 'search.sqlite'), openAt: 'startup' });
+  const searchIndexPath = join(root, 'search-index.sqlite');
+  if (native) await mount('session-search-sqlite', { indexPath: searchIndexPath, warmup: false });
   for (const service of ['workspace', 'schedule', 'client-connection']) await mount(service);
   assert.equal(resolve(ctx.sessionPersistence.root), sessions);
   const workspace = await ctx.workspaceRegistry.create(project, 'Disposable test project');
@@ -71,6 +73,8 @@ test('DSH Desktop: authorize and delete only the selected cold or live session',
     locations.set(id, ctx.sessionPersistence.locate(header).path);
     await workspace.attachSession(id);
   }
+  // Extra files inside a conversation directory are part of its record too.
+  await fs.writeFile(join(dirname(locations.get('cold')), 'record-backup.bin'), 'conversation record payload');
 
   let agent;
   if (native) {
@@ -106,6 +110,7 @@ test('DSH Desktop: authorize and delete only the selected cold or live session',
   await workspace.attachSession('live');
   await ctx.sessionPersistence.flush();
   locations.set('live', ctx.sessionPersistence.locate(agent.session.header).path);
+  await fs.writeFile(join(dirname(locations.get('live')), 'record-extra.bin'), 'running conversation record payload');
   for (const path of locations.values()) await fs.access(path);
 
   const projUnit = ctx.storageDomain.get('session_projcache')?.unit;
@@ -141,6 +146,8 @@ test('DSH Desktop: authorize and delete only the selected cold or live session',
   if (native) {
     const beforeSearch = await ctx.sessionQuery.searchEvents({ sessionId: 'live', query: 'start running turn' });
     assert.ok(beforeSearch.items.length > 0, JSON.stringify(beforeSearch).slice(0, 500));
+    const beforeIndex = await ctx.sessionSearch.search({ query: 'start running turn' });
+    assert.ok(beforeIndex.items.some(item => item.sessionId === 'live'), JSON.stringify(beforeIndex).slice(0, 500));
   }
   for (const id of ['cold', 'live']) {
     await fs.access(locations.get(id));
@@ -153,12 +160,14 @@ test('DSH Desktop: authorize and delete only the selected cold or live session',
     assert.equal(ctx.sessionPersistence.tracker.writers.has(id), false);
     assert.equal(workspace.sessionIds.includes(id), false);
     await assert.rejects(fs.access(locations.get(id)), { code: 'ENOENT' });
+    await assert.rejects(fs.access(dirname(locations.get(id))), { code: 'ENOENT' });
   }
   assert.equal(archives.length, 0);
   assert.equal(await fs.readFile(projectFile, 'utf8'), 'preserve me');
   if (native) {
     // DSH 0.4 native deletion set includes subagent children of the deleted root.
     await assert.rejects(fs.access(locations.get('child')), { code: 'ENOENT' });
+    await assert.rejects(fs.access(dirname(locations.get('child'))), { code: 'ENOENT' });
     assert.equal(workspace.sessionIds.includes('child'), false);
     for (const id of ['foreign', 'rewind-child']) {
       await fs.access(locations.get(id));
@@ -179,6 +188,18 @@ test('DSH Desktop: authorize and delete only the selected cold or live session',
       assert.equal(error.code, 'SESSION_QUERY_SESSION_NOT_FOUND', String(error));
     }
     assert.equal(afterSearchItems.length, 0, JSON.stringify(afterSearchItems).slice(0, 500));
+    const afterIndex = await ctx.sessionSearch.search({ query: 'start running turn' });
+    assert.equal(afterIndex.items.some(item => ['cold', 'live', 'child'].includes(item.sessionId)), false, JSON.stringify(afterIndex).slice(0, 500));
+    const { DatabaseSync } = await import('node:sqlite');
+    const indexDb = new DatabaseSync(searchIndexPath, { readOnly: true });
+    try {
+      for (const id of ['cold', 'live', 'child']) {
+        assert.equal(indexDb.prepare('SELECT COUNT(*) AS c FROM sessions WHERE session_id = ?').get(id).c, 0);
+      }
+    } finally { indexDb.close(); }
+    for (const id of ['foreign', 'rewind-child']) {
+      await fs.access(dirname(locations.get(id)));
+    }
   } else {
     assert.deepEqual(stops, ['live']);
     for (const id of ['foreign', 'child']) {

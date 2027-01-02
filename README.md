@@ -39,6 +39,10 @@ https://github.com/Jeatricy/DSH_Delete_Conversation
 
 Windows 版支持 **DSH 0.2.1-rc.3、0.2.1-rc.5、0.2.2-rc.1、0.2.2-rc.3、0.2.2-rc.5、0.3.0-rc.1、0.3.0-rc.2、0.3.0-rc.3 和 0.4.0-rc.2**。包清单逐一列出支持的版本。
 
+**0.4.0-rc.2（1.0.9）** 修复删除后长时间卡顿并补齐对话记录本体在新搜索索引中的清理。卡顿根因：DSH 0.4 默认把旧版 `sessionQuery` 以 `path: ':memory:'`、`openAt: 'never'` 挂载，只供不需要全文索引的调用方使用；1.0.8 却在清理阶段无条件调用 `_ensureReady()` / `_reconcile()`，导致每次删除都把全部剩余会话日志重新读取并建入一次性内存 FTS 索引，完成后即丢弃。真实配置的隔离副本（54 个项目目录、203 个会话日志、约 180 MB 压缩日志）上实测：删除 1 个冷会话总耗时约 **50.3 秒**，其中 50.05 秒都在 `query._reconcile`，真正的 `workspace.deleteSession` 只有约 0.16 秒。1.0.9 仅在索引已经打开或配置为磁盘路径时才执行对账；默认的 `:memory:` + `never` 配置不再打开或重建该索引，同一副本实测删除请求降到约 **0.27 秒**。
+
+记录本体方面：会话目录（JSONL 日志及目录内的检查点、备份等附加文件）仍由官方 `workspaceRegistry.deleteSession` 整目录移除；插件的周边清理仍覆盖投影缓存、`.bak`、旧版共享缓存记录、`sessionQuery`、定时任务和当前实例的 spill 目录。1.0.9 额外清理 DSH 0.4 实际使用的 `ctx.sessionSearch`（`cache/session-search/*.sqlite`）：官方删除不会通知该索引，默认配置下它会在后续搜索或更新时才对账；插件在删除成功后通过该索引持久化源的事务接口立即移除已删会话的记录（`sessions`、`stored_sessions`、`docs`、`paths`、`titles` 等表），不再等待后台刷新。该清理只针对本次成功删除的会话 ID，不扫描或改写项目目录、附件目录和其他会话的数据。
+
 **0.4.0-rc.2（1.0.8）** 改用 DSH 新增的官方永久删除接口 `workspaceRegistry.deleteSession(sessionId)`：插件在删除期间只对目标集合施加门禁（`agent/pre-step` 拒绝新步骤、阻止同名会话重新进入注册表或写入新日志），并在官方 `workspace/session-stop`（参数 `{ sessionIds }`）监听中释放仍处于活动状态的 Agent 句柄（运行 `agentLoop.scope` / `agentLoop.lifecycle` 清理，关闭数据写句柄并从 `agents`/`sessions` 脱离），随后由官方接口按 `SessionPersistence.reserveDeletion` 写锁删除 JSONL 记录、更新工作区/置顶/归档索引并广播 `workspace/session-deleted`，全程**不触发归档**（不清理 Git 工作树）。随后插件补充清理官方删除不处理的周边数据：投递目标为已删会话的定时任务（在定时队列中经 `removeRows` 移除）、`session_projcache` 缓存行与时间戳 `.bak` 备份及兼容格式的旧版缓存记录、`sessionQuery` 缓存与 SQLite 索引对账、当前实例的 spill 临时目录，并对冷删除项补发 `api-session/removed` 以刷新客户端列表。若历史已物理删除但某一项周边清理失败，适配器在结果中返回 `warnings`，界面弹出完成提示并列出未能完成的清理项，而不是反复重试已不存在的会话。初始化时插件检查 `deleteSession`、`capabilities().delete`、`reserveDeletion` 及所需服务结构，任一缺失即拒绝加载，不修改宿主方法。
 
 **0.2 / 0.3（1.0.7 及之前路径）** 没有公开的永久删除 API，插件会检查宿主内部结构，找到 DSH 自身的单对话生命周期清理函数，再执行停止、等待空闲、关闭写入和清除记录。在 DSH 0.3.0-rc.1、0.3.0-rc.2 和 0.3.0-rc.3 上通过 `workspace/session-stop` 请求停止活动，不调用归档操作，避免触发归档时的 Git 工作树清理。停止失败时不会继续删除对话记录。旧版保留原有归档停止流程，工作树清理仍受相应版本的归档规则约束。确认框打开后不能切换删除目标，客户端仅接受对应会话的明确成功结果。
@@ -73,7 +77,7 @@ DSH 0.2.2-rc.1 将定时任务改为宿主级管理，0.2.2-rc.3、0.2.2-rc.5、
 
 常规测试使用合成服务和临时文件夹具。版本回归测试通过临时包清单及真实 Node 包解析进入生产校验路径，覆盖九个受支持版本、未知版本、上下文缺失、混合版本、多活跃树、ESM v1/v2 解析和结构拒绝。客户端测试加载构建产物，修改前端或翻译后请先运行 `pnpm build`。
 
-1.0.8 在 Windows DSH 0.4.0-rc.2（Node 24.22.3 / Electron 44.11.5）上通过了 [桌面集成测试](./test/desktop.cjs)：94 项单元测试（含 `0.4.0` 原生删除集合、实时句柄释放、锁占用安全拒绝与重试、真实 `.bak` 与旧版缓存清理）全部通过。在临时 `DSH_HOME` 中挂载安装版的宿主服务后，经 Connection 的 Fetch 路由验证：非所有者、未确认和直接删除子会话被拒绝；删除前搜索索引能检索到运行中回复；删除**正在运行**的对话后其 JSONL 文件、writer、Agent 与 Session 注册、所属子智能体、目标定时任务、缓存 `.bak` 文件及搜索索引条目均被清除且不触发归档，同时保留无关会话、`rewind` 后代、其他定时任务、其他 `.bak` 文件和项目文件。该测试不连接正在运行的桌面会话。
+1.0.9 在 Windows DSH 0.4.0-rc.2（Node 24.22.3 / Electron 44.11.5）上通过了 [桌面集成测试](./test/desktop.cjs)：96 项单元测试（含 `0.4.0` 原生删除集合、实时句柄释放、锁占用安全拒绝与重试、真实 `.bak` 与旧版缓存清理、禁用内存查询索引不重建、新 `sessionSearch` 索引记录清除）全部通过。在临时 `DSH_HOME` 中挂载安装版的宿主服务与 `session-search-sqlite` 后，经 Connection 的 Fetch 路由验证：非所有者、未确认和直接删除子会话被拒绝；删除前新旧搜索索引都能检索到运行中回复；删除**正在运行**的对话后其会话目录（JSONL 日志及额外记录文件）、writer、Agent 与 Session 注册、所属子智能体、目标定时任务、缓存 `.bak` 文件、旧 `sessionQuery` 条目以及新 `sessionSearch` SQLite 中的会话行均被清除且不触发归档，同时保留无关会话、`rewind` 后代、其他定时任务、其他 `.bak` 文件和项目文件。该测试不连接正在运行的桌面会话。
 
 在 DSH 桌面终端的 PowerShell 中，可从仓库根目录单独运行该测试：
 
